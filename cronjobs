@@ -30,104 +30,83 @@ interface CronJobRecord {
 // =====================================================
 
 function runBashOverDoubleSsh(
-    jumpHost: string,
-    targetHost: string,
-    bashScript: string
+  jumpHost: string,
+  targetHost: string,
+  bashScript: string
 ): Promise<CommandResult> {
+  const maxRetries = 5;
+  const retryDelayMs = 3000;
 
-    const maxRetries = 5;
-    const retryDelayMs = 3000;
+  const execute = (retryCount: number): Promise<CommandResult> => {
+    return new Promise((resolve, reject) => {
+      const child = spawn("ssh", [
+        "-A",
+        jumpHost,
+        "ssh",
+        targetHost,
+        "bash -s"
+      ], {
+        stdio: ["pipe", "pipe", "pipe"]
+      });
 
-    const execute = (
-        retryCount: number
-    ): Promise<CommandResult> => {
+      let stdout = "";
+      let stderr = "";
 
-        return new Promise((resolve, reject) => {
+      child.stdout.on("data", (data) => {
+        stdout += data.toString();
+      });
 
-            const child = spawn("ssh", [
-                "-A",
-                jumpHost,
-                "ssh",
-                targetHost,
-                "bash -s"
-            ], {
-                stdio: ["pipe", "pipe", "pipe"]
-            });
+      child.stderr.on("data", (data) => {
+        stderr += data.toString();
+      });
 
-            let stdout = "";
-            let stderr = "";
-            let settled = false;
+      child.on("error", (error) => {
+        reject(error);
+      });
 
-            child.stdout.on("data", data => {
-                stdout += data.toString();
-            });
+      child.on("close", (code) => {
+        const normalizedStderr = stderr
+          .replace(/\r\n/g, "\n")
+          .trim();
 
-            child.stderr.on("data", data => {
-                stderr += data.toString();
-            });
+        const retryableError =
+          /^kex_exchange_identification: read: Connection reset by peer\nConnection reset by \S+ port 2222$/;
 
-            child.on("error", error => {
-                if (!settled) {
-                    settled = true;
-                    reject(error);
-                }
-            });
+        const shouldRetry =
+          retryableError.test(normalizedStderr) &&
+          retryCount < maxRetries;
 
-            child.on("close", code => {
+        if (shouldRetry) {
+          console.warn(
+            `La conexión SSH fue reiniciada por el servidor. ` +
+            `Reintento ${retryCount + 1} de ${maxRetries} ` +
+            `en ${retryDelayMs} ms...`
+          );
 
-                if (settled) return;
+          setTimeout(() => {
+            execute(retryCount + 1)
+              .then(resolve)
+              .catch(reject);
+          }, retryDelayMs);
 
-                const normalizedStderr = stderr
-                    .replace(/\r\n/g, "\n")
-                    .trim();
+          return;
+        }
 
-                const retryableError =
-                    /kex_exchange_identification: read: Connection reset by peer|Connection reset by \S+ port 2222/.test(
-                        normalizedStderr
-                    );
-
-                if (
-                    retryableError &&
-                    retryCount < maxRetries
-                ) {
-                    console.warn(
-                        "Reintentando SSH: " +
-                        (retryCount + 1) +
-                        "/" +
-                        maxRetries
-                    );
-
-                    settled = true;
-
-                    setTimeout(() => {
-                        execute(retryCount + 1)
-                            .then(resolve)
-                            .catch(reject);
-                    }, retryDelayMs);
-
-                    return;
-                }
-
-                settled = true;
-
-                resolve({
-                    exitCode: code ?? 1,
-                    stdout,
-                    stderr
-                });
-            });
-
-            child.stdin.on("error", () => {
-                // El proceso remoto puede cerrar stdin.
-                // El evento close reportará el resultado.
-            });
-
-            child.stdin.end(bashScript);
+        resolve({
+          exitCode: code ?? 1,
+          stdout,
+          stderr
         });
-    };
+      });
 
-    return execute(0);
+      child.stdin.write(bashScript);
+      child.stdin.end();
+    });
+  };
+
+  return execute(0);
 }
+
 
 // =====================================================
 // 3. SCRIPT BASH REMOTO
