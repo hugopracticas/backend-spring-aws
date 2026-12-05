@@ -1,1 +1,719 @@
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
+
+// 1. Configuration and types
+const kinds = ["Pod", "Deployment", "StatefulSet", "DaemonSet", "CronJob", "Job", "ReplicaSet", "ReplicationController", "PodTemplate", "PersistentVolumeClaim", "PersistentVolume"] as const;
+type Kind = typeof kinds[number];
+interface CommandResult { exitCode: number; stdout: string; stderr: string }
+interface OwnerReference { kind: string; name: string; uid: string; controller?: boolean }
+interface NfsSpec { server: string; path: string; readOnly: boolean }
+interface Volume { name: string; nfs?: NfsSpec; claim?: string; readOnly?: boolean; ephemeral?: boolean }
+interface RawResource {
+    kind: Kind; namespace: string; name: string; uid: string; owners: OwnerReference[];
+    volumes?: Volume[]; templates?: string[]; replicas?: number; start?: number;
+    pv?: string; phase?: string; nfs?: NfsSpec; claimRef?: { namespace: string; name: string; uid?: string };
+}
+interface NfsVolume extends NfsSpec { volume: string; sourceType: "Direct" | "PVC/PV" | "PV"; pvcName?: string; pvName?: string }
+interface KubernetesResourceRecord {
+    kind: Kind; namespace: string; name: string; uid: string; ownerReferences: OwnerReference[];
+    nfsVolumes: NfsVolume[]; issues: string[];
+}
+interface CollectionStatus { kind: Kind; ok: boolean; count: number; error?: string }
+interface Collection { context: string; resources: RawResource[]; statuses: CollectionStatus[] }
+const MAX_OUTPUT = 128 * 1024 * 1024;
+
+// 2. Double SSH: original transport and retry strategy, with non-interactive SSH,
+// bounded output, timeout and explicit stdin error handling.
+export function runBashOverDoubleSsh(jumpHost: string, targetHost: string, bashScript: string): Promise<CommandResult> {
+    const hostPattern = /^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+    if (!hostPattern.test(jumpHost) || !hostPattern.test(targetHost)) throw new Error("Host SSH inválido; usa alias DNS/SSH o usuario@host.");
+    const maxRetries = 5;
+    const retryDelayMs = 3000;
+    const sshOptions = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3"];
+    const execute = (retryCount: number): Promise<CommandResult> => new Promise((resolve, reject) => {
+        const child = spawn("ssh", ["-A", ...sshOptions, jumpHost, "ssh", ...sshOptions, targetHost, "bash -s"], { stdio: ["pipe", "pipe", "pipe"] });
+        const out: Buffer[] = [], err: Buffer[] = [];
+        let size = 0, failure: Error | undefined;
+        let killTimer: ReturnType<typeof setTimeout> | undefined;
+        const stop = (error: Error) => {
+            if (failure) return;
+            failure = error;
+            child.kill("SIGTERM");
+            killTimer = setTimeout(() => child.kill("SIGKILL"), 2000);
+        };
+        const timer = setTimeout(() => stop(new Error("Timeout global SSH (15 minutos)")), 15 * 60 * 1000);
+        const capture = (target: Buffer[], chunk: Buffer) => {
+            if (failure) return;
+            size += chunk.length;
+            if (size > MAX_OUTPUT) { stop(new Error("Límite de salida SSH excedido (128 MiB)")); return; }
+            target.push(chunk);
+        };
+        child.stdout.on("data", (chunk: Buffer) => capture(out, chunk));
+        child.stderr.on("data", (chunk: Buffer) => capture(err, chunk));
+        child.stdin.on("error", (error: NodeJS.ErrnoException) => { if (error.code !== "EPIPE") stop(error); });
+        child.on("error", error => { clearTimeout(timer); if (killTimer) clearTimeout(killTimer); reject(error); });
+        child.on("close", (code) => {
+            clearTimeout(timer); if (killTimer) clearTimeout(killTimer);
+            if (failure) { reject(failure); return; }
+            const stdout = Buffer.concat(out).toString("utf8"), stderr = Buffer.concat(err).toString("utf8");
+            // Only retry transport errors before any data was received; never retry a partial collection.
+            const retryable = code === 255 && !stdout.trim() && /kex_exchange_identification:.*Connection reset by peer|Connection timed out|Connection reset by .* port \d+/i.test(stderr);
+            if (retryable && retryCount < maxRetries) {
+                const delay = Math.min(retryDelayMs * 2 ** retryCount, 30000);
+                console.warn(`SSH transitorio. Reintento ${retryCount + 1}/${maxRetries} en ${delay} ms`);
+                setTimeout(() => execute(retryCount + 1).then(resolve, reject), delay);
+                return;
+            }
+            resolve({ exitCode: code ?? 1, stdout, stderr });
+        });
+        child.stdin.end(bashScript);
+    });
+    return execute(0);
+}
+
+// 3. Remote Bash + jq 1.6. One kubectl invocation per resource kind.
+// Projection happens on the target host; full manifests never cross SSH.
+export const bashScript = String.raw`
+set -euo pipefail
+command -v jq >/dev/null
+command -v kubectl >/dev/null
+context=$(kubectl config current-context)
+[[ -n "$context" ]]
+if [[ -n "\${EXPECTED_CONTEXT:-}" && "$context" != "$EXPECTED_CONTEXT" ]]; then
+    echo "Contexto inesperado; se cancelan las consultas." >&2
+    exit 1
+fi
+jq -cn --arg context "$context" '{type:"start",context:$context}'
+failed=0
+projection='def owners: [.metadata.ownerReferences[]? | {kind,name,uid,controller:(.controller // false)}];
+def nfs: {server,path,readOnly:(.readOnly // false)};
+def base($kind): {kind:$kind,namespace:(.metadata.namespace // ""),name:.metadata.name,uid:.metadata.uid,owners:owners};
+def podspec($kind): if $kind == "Pod" then .spec elif $kind == "CronJob" then .spec.jobTemplate.spec.template.spec elif $kind == "PodTemplate" then .template.spec else .spec.template.spec end;
+def volumes($kind): [podspec($kind).volumes[]? | if .nfs then {name,nfs:(.nfs|nfs)} elif .persistentVolumeClaim then {name,claim:.persistentVolumeClaim.claimName,readOnly:(.persistentVolumeClaim.readOnly // false)} elif .ephemeral then {name,ephemeral:true} else empty end];
+if (.items|type) != "array" then error("Expected Kubernetes list") else .items[] end |
+base($kind) + (if $kind == "PersistentVolume" then {phase:(.status.phase // ""),nfs:(if .spec.nfs then .spec.nfs|nfs else null end),claimRef:(if .spec.claimRef then .spec.claimRef|{namespace,name,uid} else null end)}
+elif $kind == "PersistentVolumeClaim" then {phase:(.status.phase // ""),pv:(.spec.volumeName // "")}
+else {volumes:volumes($kind)} + (if $kind == "StatefulSet" then {templates:[.spec.volumeClaimTemplates[]?.metadata.name],replicas:(.spec.replicas // 1),start:(.spec.ordinals.start // 0)} else {} end) end) |
+{type:"resource",data:.}'
+collect() {
+    local kind="$1" resource="$2" scope="$3" projected count
+    local -a args=()
+    if [[ "$scope" == namespaced ]]; then args=(-A); fi
+    echo "Consultando $kind..." >&2
+    if projected=$(kubectl --context "$context" --request-timeout=60s get "$resource" "\${args[@]}" -o json | jq -c --arg kind "$kind" "$projection"); then
+        count=0
+        if [[ -n "$projected" ]]; then
+            printf '%s\n' "$projected"
+            count=$(printf '%s\n' "$projected" | wc -l)
+        fi
+        jq -cn --arg kind "$kind" --argjson count "$count" '{type:"status",kind:$kind,ok:true,count:$count}'
+    else
+        failed=1
+        echo "ERROR: no se pudo consultar/procesar $kind (ver diagnóstico kubectl/jq)" >&2
+        jq -cn --arg kind "$kind" '{type:"status",kind:$kind,ok:false,count:0,error:"Falló kubectl o jq; consultar stderr."}'
+    fi
+}
+collect PersistentVolume persistentvolumes cluster
+collect PersistentVolumeClaim persistentvolumeclaims namespaced
+collect Pod pods namespaced
+collect Deployment deployments.apps namespaced
+collect StatefulSet statefulsets.apps namespaced
+collect DaemonSet daemonsets.apps namespaced
+collect CronJob cronjobs.batch namespaced
+collect Job jobs.batch namespaced
+collect ReplicaSet replicasets.apps namespaced
+collect ReplicationController replicationcontrollers namespaced
+collect PodTemplate podtemplates namespaced
+jq -cn --argjson partial "$failed" '{type:"end",partial:($partial == 1)}'
+if (( failed )); then exit 2; fi
+` .replace(/\\\$\{/g, "${");
+
+// 4. Protocol validation: fail closed on malformed/truncated SSH output.
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const nonempty = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+const validNfs = (v: unknown): v is NfsSpec => isObject(v) && nonempty(v.server) && nonempty(v.path) && typeof v.readOnly === "boolean";
+const validKind = (v: unknown): v is Kind => kinds.includes(v as Kind);
+const key = (namespace: string, name: string) => JSON.stringify([namespace, name]);
+function validateResource(r: unknown): asserts r is RawResource {
+    if (!isObject(r) || !validKind(r.kind) || !nonempty(r.name) || !nonempty(r.uid) || typeof r.namespace !== "string" || (r.kind === "PersistentVolume" ? r.namespace !== "" : !r.namespace) || !Array.isArray(r.owners) || !r.owners.every(o => isObject(o) && nonempty(o.kind) && nonempty(o.name) && nonempty(o.uid))) throw new Error("Recurso inválido en salida remota");
+    if (r.kind === "PersistentVolume") {
+        if (typeof r.phase !== "string" || (r.nfs != null && !validNfs(r.nfs)) || (r.claimRef != null && (!isObject(r.claimRef) || !nonempty(r.claimRef.namespace) || !nonempty(r.claimRef.name) || (r.claimRef.uid != null && typeof r.claimRef.uid !== "string")))) throw new Error("PV inválido");
+    } else if (r.kind === "PersistentVolumeClaim") {
+        if (typeof r.phase !== "string" || typeof r.pv !== "string") throw new Error("PVC inválido");
+    } else {
+        if (!Array.isArray(r.volumes) || !r.volumes.every(v => isObject(v) && nonempty(v.name) && (v.nfs != null ? validNfs(v.nfs) : nonempty(v.claim) ? typeof v.readOnly === "boolean" : v.ephemeral === true))) throw new Error("Volumen inválido");
+        if (r.kind === "StatefulSet" && (!Array.isArray(r.templates) || !r.templates.every(nonempty) || !Number.isSafeInteger(r.replicas) || Number(r.replicas) < 0 || !Number.isSafeInteger(r.start) || Number(r.start) < 0)) throw new Error("StatefulSet inválido");
+    }
+}
+export function parseCollection(stdout: string, exitCode: number): Collection {
+    if (exitCode !== 0 && exitCode !== 2) throw new Error(`Ejecución remota fallida: ${exitCode}`);
+    const lines = stdout.split(/\r?\n/).filter(line => line.trim());
+    if (lines.length < 2) throw new Error("Protocolo remoto incompleto");
+    const start = JSON.parse(lines[0]), end = JSON.parse(lines[lines.length - 1]);
+    if (start?.type !== "start" || !nonempty(start.context) || end?.type !== "end" || typeof end.partial !== "boolean" || end.partial !== (exitCode === 2)) throw new Error("Inicio/fin de colección inválido");
+    const resources: RawResource[] = [], statuses: CollectionStatus[] = [];
+    const counts = new Map<Kind, number>(), seen = new Set<string>(), finished = new Set<Kind>();
+    for (const line of lines.slice(1, -1)) {
+        const message = JSON.parse(line);
+        if (message?.type === "resource") {
+            const r: unknown = message.data; validateResource(r);
+            const id = JSON.stringify([r.kind, r.namespace, r.name]);
+            if (seen.has(id) || finished.has(r.kind)) throw new Error("Recurso duplicado o fuera de orden");
+            seen.add(id); resources.push(r); counts.set(r.kind, (counts.get(r.kind) ?? 0) + 1);
+        } else if (message?.type === "status") {
+            const { kind, ok, count, error } = message;
+            if (!validKind(kind) || finished.has(kind) || typeof ok !== "boolean" || !Number.isSafeInteger(count) || count !== (counts.get(kind) ?? 0) || (!ok && (count !== 0 || !nonempty(error)))) throw new Error("Estado de consulta inconsistente");
+            finished.add(kind); statuses.push({kind,ok,count,error});
+        } else throw new Error("Mensaje remoto desconocido");
+    }
+    if (finished.size !== kinds.length || statuses.some(s => !s.ok) !== end.partial) throw new Error("Colección incompleta o estados inconsistentes");
+    return { context:start.context, resources, statuses };
+}
+
+// 5. Resolve PVC -> PV using exact namespace/name, binding and UID.
+export function buildInventory(collection: Collection): KubernetesResourceRecord[] {
+    const pvMap = new Map<string, RawResource>(), pvcMap = new Map<string, RawResource>(), pvcByNamespace = new Map<string, RawResource[]>();
+    for (const r of collection.resources) {
+        if (r.kind === "PersistentVolume") pvMap.set(r.name,r);
+        if (r.kind === "PersistentVolumeClaim") {
+            pvcMap.set(key(r.namespace,r.name),r);
+            const list = pvcByNamespace.get(r.namespace) ?? []; list.push(r); pvcByNamespace.set(r.namespace,list);
+        }
+    }
+    const ok = (kind: Kind) => collection.statuses.some(s => s.kind === kind && s.ok);
+    return collection.resources.map(r => {
+        const record: KubernetesResourceRecord = {kind:r.kind,namespace:r.namespace,name:r.name,uid:r.uid,ownerReferences:r.owners,nfsVolumes:[],issues:[]};
+        const issue = (message: string) => record.issues.push(message);
+        const resolveClaim = (volume: string, claim: string, readOnly = false, ownerUid?: string) => {
+            const pvc = pvcMap.get(key(r.namespace,claim));
+            const label = `${volume} → PVC ${claim}`;
+            if (!pvc) { issue(`${label}: ${ok("PersistentVolumeClaim") ? "no encontrado" : "consulta PVC fallida"}`); return; }
+            if (ownerUid && !pvc.owners.some(o => o.uid === ownerUid && o.kind === "Pod")) { issue(`${label}: propietario efímero no coincide`); return; }
+            if (!pvc.pv || pvc.phase !== "Bound") { issue(`${label}: sin enlace Bound (${pvc.phase || "desconocido"})`); return; }
+            const pv = pvMap.get(pvc.pv);
+            if (!pv) { issue(`${label}: PV ${pvc.pv} ${ok("PersistentVolume") ? "no encontrado" : "no consultado"}`); return; }
+            if (pv.phase !== "Bound" || pv.claimRef?.namespace !== pvc.namespace || pv.claimRef?.name !== pvc.name || pv.claimRef?.uid !== pvc.uid) { issue(`${label}: enlace PV ${pv.name} no verificable`); return; }
+            // A bound non-NFS PV (including CSI) is outside the requested NFS scope.
+            if (pv.nfs) record.nfsVolumes.push({...pv.nfs,readOnly:readOnly || pv.nfs.readOnly,volume,sourceType:"PVC/PV",pvcName:claim,pvName:pv.name});
+        };
+        if (r.kind === "PersistentVolume") {
+            if (r.nfs) record.nfsVolumes.push({...r.nfs,volume:r.name,sourceType:"PV",pvName:r.name});
+        } else if (r.kind === "PersistentVolumeClaim") {
+            resolveClaim(r.name,r.name);
+        } else {
+            const templates = new Set(r.templates ?? []);
+            for (const v of r.volumes ?? []) {
+                if (templates.has(v.name)) continue; // StatefulSet claim templates take precedence.
+                if (v.nfs) record.nfsVolumes.push({...v.nfs,volume:v.name,sourceType:"Direct"});
+                else if (v.claim) resolveClaim(v.name,v.claim,v.readOnly);
+                else if (v.ephemeral) {
+                    if (r.kind === "Pod") resolveClaim(v.name,`${r.name}-${v.name}`,false,r.uid);
+                    else issue(`${v.name}: PVC efímero se determina en el Pod creado`);
+                }
+            }
+            for (const template of templates) {
+                const prefix = `${template}-${r.name}-`;
+                const start = r.start ?? 0, end = start + (r.replicas ?? 1);
+                const claims = (pvcByNamespace.get(r.namespace) ?? []).filter(p => {
+                    if (!p.name.startsWith(prefix)) return false;
+                    const suffix = p.name.slice(prefix.length), ordinal = Number(suffix);
+                    return /^(0|[1-9][0-9]*)$/.test(suffix) && Number.isSafeInteger(ordinal) && ordinal >= start && ordinal < end;
+                });
+                for (const claim of claims) resolveClaim(template,claim.name);
+                if (claims.length < end-start) issue(`${template}: ${end-start-claims.length} PVC(s) esperados no encontrados o no consultados`);
+                if (end === start) issue(`${template}: StatefulSet sin réplicas deseadas; destino de la plantilla no resuelto`);
+            }
+        }
+        return record;
+    }).sort((a,b) => a.kind.localeCompare(b.kind) || a.namespace.localeCompare(b.namespace) || a.name.localeCompare(b.name));
+}
+
+// 6. HTML rendering (original visual style, no external assets).
+export function escapeHtml(value: string): string {
+    return value.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#039;");
+}
+const h = escapeHtml;
+const statusOf = (r: KubernetesResourceRecord) => r.nfsVolumes.length ? (r.issues.length ? "NFS + no resuelto" : "Con NFS") : r.issues.length ? "No resuelto" : "Sin NFS identificado";
+
+const originalCss = String.raw`
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    font-family: Arial, Helvetica, sans-serif;
+    background: #f4f7fb;
+    color: #1f2937;
+}
+
+.header {
+    background: linear-gradient(135deg, #172554, #1e40af);
+    color: white;
+    padding: 32px 45px;
+}
+
+.header h1 {
+    margin: 0 0 8px;
+    font-size: 28px;
+}
+
+.header p {
+    margin: 0;
+    color: #cbd5e1;
+}
+
+.container {
+    width: 96%;
+    margin: 28px auto;
+}
+
+/* METRICAS */
+
+.summary {
+    display: grid;
+    grid-template-columns:
+        repeat(auto-fit, minmax(190px, 1fr));
+    gap: 18px;
+    margin-bottom: 24px;
+}
+
+.card {
+    background: white;
+    padding: 22px;
+    border-radius: 12px;
+    border: 1px solid #e5e7eb;
+    box-shadow: 0 3px 10px rgba(0,0,0,.06);
+}
+
+.card-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: #64748b;
+    text-transform: uppercase;
+}
+
+.card-value {
+    margin-top: 8px;
+    font-size: 30px;
+    font-weight: bold;
+    color: #172554;
+}
+
+/* FILTROS */
+
+.filters {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 20px;
+    background: white;
+    border: 1px solid #e5e7eb;
+    border-radius: 12px;
+    padding: 18px 22px;
+    margin-bottom: 20px;
+}
+
+.filter-info {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.filter-info strong {
+    color: #172554;
+}
+
+.filter-info span {
+    color: #64748b;
+    font-size: 13px;
+}
+
+.toggle-section {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 16px;
+}
+
+#visibleCounter {
+    font-size: 13px;
+    color: #64748b;
+    font-weight: 600;
+}
+
+/* TOGGLE */
+
+.toggle-container {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    cursor: pointer;
+    user-select: none;
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.toggle-container input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+}
+
+.toggle-slider {
+    width: 46px;
+    height: 24px;
+    background: #cbd5e1;
+    border-radius: 999px;
+    position: relative;
+    transition: background .25s;
+}
+
+.toggle-slider::before {
+    content: "";
+    position: absolute;
+    width: 18px;
+    height: 18px;
+    left: 3px;
+    top: 3px;
+    background: white;
+    border-radius: 50%;
+    transition: transform .25s;
+    box-shadow: 0 1px 4px rgba(0,0,0,.2);
+}
+
+.toggle-container input:checked + .toggle-slider {
+    background: #2563eb;
+}
+
+.toggle-container input:checked + .toggle-slider::before {
+    transform: translateX(22px);
+}
+
+.toggle-container input:focus-visible + .toggle-slider {
+    outline: 3px solid #93c5fd;
+    outline-offset: 3px;
+}
+
+/* TABLA */
+
+.table-container {
+    background: white;
+    border: 1px solid #e5e7eb;
+    border-radius: 12px;
+    overflow-x: auto;
+    box-shadow: 0 3px 10px rgba(0,0,0,.06);
+}
+
+table {
+    width: 100%;
+    min-width: 950px;
+    border-collapse: collapse;
+}
+
+thead {
+    background: #172554;
+    color: white;
+}
+
+th {
+    padding: 16px 18px;
+    font-size: 12px;
+    text-transform: uppercase;
+    text-align: left;
+    white-space: nowrap;
+}
+
+td {
+    padding: 14px 16px;
+    border-bottom: 1px solid #e5e7eb;
+    vertical-align: top;
+}
+
+tbody tr:hover {
+    background: #eff6ff;
+}
+
+.namespace {
+    min-width: 180px;
+    overflow-wrap: anywhere;
+}
+
+.cronjob-name {
+    min-width: 240px;
+    font-weight: 700;
+    color: #172554;
+    overflow-wrap: anywhere;
+}
+
+.nfs-card {
+    min-width: 260px;
+}
+
+.volume-name {
+    color: #1e40af;
+    font-weight: bold;
+    margin-bottom: 12px;
+    overflow-wrap: anywhere;
+}
+
+.field-label {
+    color: #64748b;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    margin: 9px 0 5px;
+}
+
+.server {
+    display: inline-block;
+    background: #dbeafe;
+    color: #1d4ed8;
+    padding: 6px 9px;
+    border-radius: 5px;
+    font-family: monospace;
+    font-size: 12px;
+}
+
+.nfs-path {
+    background: #f1f5f9;
+    color: #374151;
+    padding: 7px 9px;
+    border-radius: 5px;
+    font-family: monospace;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+
+.empty {
+    color: #94a3b8;
+    text-align: center;
+    vertical-align: middle;
+}
+
+.without-nfs {
+    background: #fafafa;
+}
+
+.no-nfs-label {
+    display: block;
+    width: fit-content;
+    margin-top: 8px;
+    padding: 4px 9px;
+    background: #fee2e2;
+    color: #991b1b;
+    border-radius: 20px;
+    font-size: 11px;
+}
+
+.hidden-row {
+    display: none;
+}
+
+.footer {
+    text-align: center;
+    color: #64748b;
+    font-size: 12px;
+    padding: 28px;
+}
+
+@media (max-width: 850px) {
+    .header {
+        padding: 24px;
+    }
+
+    .filters {
+        flex-direction: column;
+        align-items: flex-start;
+    }
+
+    .container {
+        width: 98%;
+    }
+}
+`;
+const extraCss = String.raw`
+.header .metadata { display:flex; flex-wrap:wrap; gap:10px 25px; margin-top:16px; font-size:13px; color:#cbd5e1; overflow-wrap:anywhere; }
+.collection { background:white; border:1px solid #e5e7eb; border-radius:12px; padding:18px 22px; margin-bottom:20px; }
+.collection.partial { border-left:5px solid #b45309; }
+.collection h2,.filters h2 { font-size:16px; margin:0 0 10px; color:#172554; }
+.collection p { margin:6px 0; color:#475569; font-size:13px; }
+.collection summary { cursor:pointer; font-size:13px; font-weight:bold; color:#1e40af; margin:10px 0; }
+.status-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:8px 16px; font-size:13px; }
+.ok { color:#166534; } .warn { color:#92400e; } .bad { color:#991b1b; }
+.distribution { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:10px 25px; margin-top:12px; }
+.bar-row { display:grid; grid-template-columns:140px 1fr 65px; align-items:center; gap:8px; font-size:12px; }
+.bar-track { height:8px; background:#e2e8f0; border-radius:6px; overflow:hidden; }
+.bar-fill { height:100%; background:#2563eb; border-radius:6px; }
+.filters { display:block; } .filter-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px; }
+.filter-grid label { display:flex; flex-direction:column; gap:5px; font-size:12px; font-weight:bold; color:#475569; }
+input[type=search],select { width:100%; min-height:37px; padding:8px; font:inherit; background:white; color:#1f2937; border:1px solid #cbd5e1; border-radius:6px; }
+.filter-actions { display:flex; flex-wrap:wrap; gap:14px; align-items:center; margin-top:16px; }
+.filter-actions button { border:1px solid #cbd5e1; border-radius:6px; background:white; color:#172554; font:inherit; font-size:13px; padding:8px 12px; cursor:pointer; }
+.filter-actions button.primary { background:#1e40af; color:white; border-color:#1e40af; }
+button:focus-visible,input:focus-visible,select:focus-visible { outline:3px solid #93c5fd; outline-offset:2px; }
+.table-container { max-height:75vh; overflow:auto; } thead th { position:sticky; top:0; background:#172554; z-index:1; }
+th button { font:inherit; font-weight:inherit; color:inherit; text-transform:inherit; border:0; background:none; cursor:pointer; padding:0; text-align:left; }
+.kind { color:#1e40af; font-size:12px; font-weight:bold; } .owner { font-size:12px; min-width:150px; overflow-wrap:anywhere; }
+.resource-name { min-width:230px; font-weight:700; color:#172554; overflow-wrap:anywhere; }
+.status-label { display:inline-block; margin-top:7px; padding:4px 8px; border-radius:12px; font-size:11px; font-weight:normal; background:#dcfce7; color:#166534; }
+.status-label.warn { background:#fef3c7; color:#92400e; } .status-label.none { background:#fee2e2; color:#991b1b; }
+.issue-list { margin:8px 0 0; padding-left:17px; color:#92400e; font-size:12px; font-weight:normal; }
+.volume-meta { margin-top:7px; font-size:12px; color:#475569; overflow-wrap:anywhere; }
+.nfs-card .server { overflow-wrap:anywhere; max-width:100%; } .no-results { padding:30px; text-align:center; color:#64748b; }
+[hidden] { display:none !important; }
+@media(max-width:850px) { .collection,.filters { padding:14px; } .bar-row { grid-template-columns:120px 1fr 55px; } }
+@media print { .filters { display:none; } .table-container { max-height:none; overflow:visible; } thead th { position:static; } }
+`;
+// JSON goes into an inert script element. Escaping '<' prevents closing the element.
+const jsonForHtml = (value: unknown) => JSON.stringify(value).replace(/</g,"\\u003c").replace(/>/g,"\\u003e").replace(/&/g,"\\u0026");
+const clientJs = String.raw`
+(function () {
+    "use strict";
+    const data = JSON.parse(document.getElementById("inventory-data").textContent);
+    const $ = id => document.getElementById(id);
+    const body = $("inventoryBody"), controls = ["search","kind","namespace","server","nfsPath","volume","status","source","ownerSearch","showWithoutNfs","showManaged"];
+    const rows = Array.from(body.querySelectorAll("tr[data-index]"));
+    const normalize = v => String(v || "").toLowerCase();
+    const contains = (value, query) => normalize(value).includes(normalize(query).trim());
+    const status = r => r.nfsVolumes.length ? (r.issues.length ? "NFS + no resuelto" : "Con NFS") : r.issues.length ? "No resuelto" : "Sin NFS identificado";
+    const owners = r => r.ownerReferences.map(o => o.kind + "/" + o.name).join("; ");
+    const managed = r => r.ownerReferences.some(o => o.controller === true);
+    const searchable = data.map(r => [r.kind,r.namespace,r.name,status(r),owners(r),...r.issues,...r.nfsVolumes.flatMap(v=>[v.volume,v.server,v.path,v.sourceType,v.pvcName,v.pvName])].join(" ").toLowerCase());
+    let order = data.map((_,i)=>i), visible = order.slice(), sortKey = "", direction = 1;
+    const value = id => $(id).value;
+    function refresh() {
+        const q = normalize(value("search")).trim();
+        const hasVolumeFilter = ["server","nfsPath","volume","source"].some(id => value(id).trim());
+        visible = order.filter(i => {
+            const r = data[i];
+            return (!q || searchable[i].includes(q)) && (!value("kind") || r.kind === value("kind")) &&
+                (!value("namespace") || (r.namespace || "(cluster)") === value("namespace")) && (!value("status") || status(r) === value("status")) &&
+                ($("showWithoutNfs").checked || r.nfsVolumes.length > 0 || r.issues.length > 0) &&
+                ($("showManaged").checked || !managed(r)) && contains(owners(r),value("ownerSearch")) &&
+                (!hasVolumeFilter || r.nfsVolumes.some(v => (!value("server") || v.server === value("server")) && contains(v.path,value("nfsPath")) && contains(v.volume,value("volume")) && (!value("source") || v.sourceType === value("source"))));
+        });
+        const selected = new Set(visible);
+        rows.forEach((row,i) => { row.hidden = !selected.has(i); });
+        $("noResults").hidden = visible.length > 0;
+        $("visibleCounter").textContent = visible.length + " visibles de " + data.length + " objetos";
+    }
+    let debounce;
+    controls.forEach(id => {
+        const el = $(id);
+        el.addEventListener(el.type === "search" ? "input" : "change", () => {
+            clearTimeout(debounce);
+            if (el.type === "search") debounce = setTimeout(refresh,100); else refresh();
+        });
+    });
+    $("resetFilters").addEventListener("click", () => {
+        controls.forEach(id => {const el=$(id); if(el.type==="checkbox") el.checked=true; else el.value="";});
+        refresh();
+    });
+    const sortValue = (r,k) => k === "owners" ? owners(r) : k === "status" ? status(r) : k === "count" ? r.nfsVolumes.length : r[k];
+    document.querySelectorAll("button[data-sort]").forEach(button => button.addEventListener("click", () => {
+        const k = button.dataset.sort;
+        direction = sortKey === k ? -direction : 1; sortKey = k;
+        order.sort((a,b) => {const x=sortValue(data[a],k),y=sortValue(data[b],k); return direction*(typeof x==="number"?x-y:String(x).localeCompare(String(y),undefined,{numeric:true})) || a-b;});
+        const fragment = document.createDocumentFragment();
+        order.forEach(i=>fragment.appendChild(rows[i])); body.insertBefore(fragment,$("noResults"));
+        document.querySelectorAll("th[aria-sort]").forEach(th=>th.setAttribute("aria-sort","none"));
+        button.closest("th").setAttribute("aria-sort",direction===1?"ascending":"descending"); refresh();
+    }));
+    // Quote fields and neutralize spreadsheet formula prefixes, including leading whitespace.
+    const csvCell = value => { let s=String(value ?? ""); if (/^[\s\uFEFF]*[=+\-@]|^[\t\r\n]/.test(s)) s="'"+s; return '"'+s.replace(/"/g,'""')+'"'; };
+    $("exportCsv").addEventListener("click", () => {
+        refresh();
+        const output = [["Kind","Namespace","Name","OwnerReferences","Status","Volume","Source","NFS Server","NFS Path","Declared ReadOnly","PVC","PV","Issues"]];
+        visible.forEach(i => {const r=data[i], base=[r.kind,r.namespace,r.name,owners(r),status(r)];
+            const vols=r.nfsVolumes.length?r.nfsVolumes:[{}];
+            vols.forEach(v=>output.push([...base,v.volume,v.sourceType,v.server,v.path,v.readOnly,v.pvcName,v.pvName,r.issues.join("; ")]));
+        });
+        const blob=new Blob(["\uFEFF"+output.map(row=>row.map(csvCell).join(",")).join("\r\n")],{type:"text/csv;charset=utf-8"});
+        const url=URL.createObjectURL(blob), a=document.createElement("a"); a.href=url; a.download="kubernetes-nfs-filtered.csv"; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(url),1000);
+    });
+    refresh();
+})();
+`;
+export function generateHtmlReport(collection: Collection, records: KubernetesResourceRecord[], region = "No especificada", generated = new Date()): string {
+    const partial = collection.statuses.some(s=>!s.ok);
+    const withNfs = records.filter(r=>r.nfsVolumes.length>0).length;
+    const withoutNfs = records.filter(r=>!r.nfsVolumes.length && !r.issues.length).length;
+    const unresolved = records.filter(r=>r.issues.length>0).length;
+    const volumes = records.flatMap(r=>r.nfsVolumes);
+    const servers = [...new Set(volumes.map(v=>v.server))].sort();
+    const destinations = new Set(volumes.map(v=>key(v.server,v.path))).size;
+    const max = records.reduce((n,r)=>Math.max(n,r.nfsVolumes.length),1);
+    const options = (values:string[]) => '<option value="">Todos</option>'+[...new Set(values)].sort((a,b)=>a.localeCompare(b)).map(v=>`<option value="${h(v)}">${h(v)}</option>`).join("");
+    const metrics = [["Objetos analizados",records.length],["Objetos con NFS",withNfs],["Referencias NFS",volumes.length],["Objetos sin NFS identificado",withoutNfs],["Objetos con dudas de resolución",unresolved],["Servidores NFS",servers.length],["Destinos NFS únicos",destinations]] as const;
+    const rows = records.map((r,index)=>{
+        const status=statusOf(r), owner=r.ownerReferences.map(o=>`${h(o.kind)}/${h(o.name)}${o.controller?" (controller)":""}`).join("<br>") || "—";
+        const cells = Array.from({length:max},(_,i)=>{
+            const v=r.nfsVolumes[i]; if(!v) return '<td class="empty">—</td>';
+            return `<td><div class="nfs-card"><div class="volume-name">${h(v.volume)}</div><div class="field-label">NFS Server</div><div class="server">${h(v.server)}</div><div class="field-label">NFS Path</div><div class="nfs-path">${h(v.path)}</div><div class="volume-meta">Origen: ${h(v.sourceType)}<br>ReadOnly declarado: ${v.readOnly?"Sí":"No"}${v.pvcName?`<br>PVC: ${h(v.pvcName)}`:""}${v.pvName?`<br>PV: ${h(v.pvName)}`:""}</div></div></td>`;
+        }).join("");
+        return `<tr data-index="${index}" class="${!r.nfsVolumes.length?"without-nfs":"with-nfs"}"><td class="kind">${h(r.kind)}</td><td class="namespace">${h(r.namespace||"(cluster)")}</td><td class="resource-name">${h(r.name)}<br><span class="status-label ${r.issues.length?"warn":r.nfsVolumes.length?"":"none"}">${h(status)}</span>${r.issues.length?`<ul class="issue-list">${r.issues.map(x=>`<li>${h(x)}</li>`).join("")}</ul>`:""}</td><td class="owner">${owner}</td><td>${r.nfsVolumes.length}</td>${cells}</tr>`;
+    }).join("");
+    const collectionRows=collection.statuses.map(s=>`<div class="${s.ok?"ok":"bad"}">${h(s.kind)} — ${s.ok?`${s.count} objetos`:`ERROR: ${h(s.error||"fallo")}`}</div>`).join("");
+    const bars=kinds.map(k=>{ const total=records.filter(r=>r.kind===k).length, n=records.filter(r=>r.kind===k&&r.nfsVolumes.length).length, failed=collection.statuses.some(s=>s.kind===k&&!s.ok); return `<div class="bar-row"><span>${k}</span><div class="bar-track"><div class="bar-fill" style="width:${total?100*n/total:0}%"></div></div><span>${failed?"Error":`${n}/${total}`}</span></div>`; }).join("");
+    const th=(label:string,k:string)=>`<th aria-sort="none"><button type="button" data-sort="${k}">${label} ↕</button></th>`;
+    return `<!DOCTYPE html>
+<html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Kubernetes NFS Inventory Report</title><style>${originalCss}${extraCss}</style></head>
+<body><header class="header"><h1>Kubernetes NFS Inventory</h1><p>Inventario de NFS directos y mediante PVC/PV · V2.0</p><div class="metadata"><span>Contexto: ${h(collection.context)}</span><span>Región: ${h(region)}</span><span>Generado: ${h(generated.toISOString())} (UTC)</span><span>Estado: ${partial?"INCOMPLETO":"CONSULTAS COMPLETADAS"}</span></div></header>
+<main class="container"><section class="collection ${partial?"partial":""}"><h2 class="${partial?"warn":"ok"}">${partial?"Reporte parcial — una o más consultas fallaron":"Consultas completadas"}</h2><p>Inventario de configuración declarada; no verifica montajes, permisos efectivos ni conectividad NFS. CSI y recursos personalizados quedan fuera del alcance.</p><p>Los conteos son por objeto/referencia, no por almacenamiento físico. Los destinos únicos se calculan por servidor + ruta literal. Los objetos con NFS y dudas pueden aparecer en ambos indicadores.</p><details ${partial?"open":""}><summary>Estado de las consultas (${collection.statuses.filter(s=>s.ok).length}/${kinds.length})</summary><div class="status-grid">${collectionRows}</div></details></section>
+<section class="summary">${metrics.map(([label,n])=>`<div class="card"><div class="card-title">${h(label)}</div><div class="card-value">${n}</div></div>`).join("")}</section>
+<section class="collection"><h2>Distribución de objetos con NFS por Kind</h2><p>Con NFS / total analizado · métricas globales</p><div class="distribution">${bars}</div></section>
+<section class="filters"><h2>Filtros</h2><div class="filter-grid">
+<label>Búsqueda global<input id="search" type="search" placeholder="Nombre, volumen, servidor, ruta..."></label>
+<label>Kind<select id="kind">${options(records.map(r=>r.kind))}</select></label>
+<label>Namespace<select id="namespace">${options(records.map(r=>r.namespace||"(cluster)"))}</select></label>
+<label>NFS Server<select id="server">${options(servers)}</select></label>
+<label>NFS Path<input id="nfsPath" type="search" placeholder="Ruta contiene..."></label>
+<label>Nombre del volumen<input id="volume" type="search" placeholder="Volumen contiene..."></label>
+<label>Estado<select id="status">${options(["Con NFS","Sin NFS identificado","No resuelto","NFS + no resuelto"])}</select></label>
+<label>Origen<select id="source">${options(["Direct","PVC/PV","PV"])}</select></label>
+<label>Owner<input id="ownerSearch" type="search" placeholder="Kind/nombre del propietario"></label></div>
+<div class="filter-actions"><label class="toggle-container"><span>Mostrar objetos sin NFS</span><input type="checkbox" id="showWithoutNfs" checked><span class="toggle-slider"></span></label><label class="toggle-container"><span>Mostrar objetos administrados</span><input type="checkbox" id="showManaged" checked><span class="toggle-slider"></span></label><span id="visibleCounter" aria-live="polite"></span><button type="button" id="resetFilters">Limpiar filtros</button><button type="button" class="primary" id="exportCsv">Exportar CSV</button></div><p style="font-size:12px;color:#64748b;margin-bottom:0">Los filtros por volumen seleccionan objetos que tienen al menos un volumen coincidente; se mantienen todas sus referencias en la fila y en el CSV. Ocultar objetos sin NFS conserva los no resueltos. Administrado = ownerReference con controller=true.</p></section>
+<section class="table-container"><table><thead><tr>${th("Kind","kind")}${th("Namespace","namespace")}${th("Nombre","name")}${th("Owner","owners")}${th("NFS #","count")}${Array.from({length:max},(_,i)=>`<th>NFS ${i+1}</th>`).join("")}</tr></thead><tbody id="inventoryBody">${rows}<tr id="noResults" ${records.length?"hidden":""}><td colspan="${5+max}" class="no-results">No se encontraron resultados.</td></tr></tbody></table></section>
+<footer class="footer">Kubernetes NFS Inventory · V2.0 · ${h(generated.toISOString())} · Uso interno</footer></main>
+<script type="application/json" id="inventory-data">${jsonForHtml(records)}</script><script>${clientJs}</script></body></html>`;
+}
+
+// 7. Entry point. Timestamped private report, atomic publication, partial exit code 2.
+async function main(): Promise<void> {
+    // Keep these values as placeholders or supply environment variables locally.
+    const jumpHost = process.env.JUMP_HOST || "TU_JUMP_HOST";
+    const targetHost = process.env.TARGET_HOST || "TU_TARGET_HOST";
+    const expectedContext = process.env.KUBE_EXPECTED_CONTEXT;
+    const region = process.env.KUBE_REGION || "No especificada";
+    if (jumpHost === "TU_JUMP_HOST" || targetHost === "TU_TARGET_HOST") throw new Error("Configura jumpHost/targetHost o JUMP_HOST/TARGET_HOST.");
+    console.log("Kubernetes NFS Inventory V2.0");
+    const shellQuote = (value: string) => "'" + value.replace(/'/g, "'\"'\"'") + "'";
+    const result = await runBashOverDoubleSsh(jumpHost,targetHost,`EXPECTED_CONTEXT=${shellQuote(expectedContext || "")}\n${bashScript}`);
+    if (result.stderr.trim()) console.error(result.stderr.trim());
+    const collection = parseCollection(result.stdout,result.exitCode);
+    if (expectedContext && collection.context !== expectedContext) throw new Error(`Contexto inesperado: ${collection.context}; esperado: ${expectedContext}. No se publicará un reporte.`);
+    if (!expectedContext) console.warn("KUBE_EXPECTED_CONTEXT no definido: verifica el contexto del reporte.");
+    const records = buildInventory(collection);
+    const generated = new Date(), partial = result.exitCode === 2;
+    const stamp = generated.toISOString().replace(/[:.]/g,"-");
+    const reportPath = path.resolve(process.cwd(),`kubernetes-nfs-report-${stamp}-${process.pid}${partial?"-partial":""}.html`);
+    const temp = reportPath+".tmp";
+    let created = false;
+    try {
+        const html = generateHtmlReport(collection,records,region,generated);
+        const fd = fs.openSync(temp,"wx",0o600); created = true;
+        try { fs.writeFileSync(fd,html,"utf8"); } finally { fs.closeSync(fd); }
+        fs.renameSync(temp,reportPath);
+    } catch(error) { if (created) { try { fs.unlinkSync(temp); } catch {} } throw error; }
+    console.log(`Contexto: ${collection.context}\nObjetos: ${records.length}\nReferencias NFS: ${records.reduce((n,r)=>n+r.nfsVolumes.length,0)}\nReporte local: ${reportPath}\nEstado: ${partial?"PARCIAL":"CONSULTAS COMPLETADAS"}`);
+    process.exitCode = partial?2:0;
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+    main().catch(error=>{ console.error("Error:",error); process.exitCode=1; });
+}
 
