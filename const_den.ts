@@ -1,0 +1,11 @@
+export const SOURCE_BACKUP_DEVICE_DIRECTORY = "/vol/dbbackup_vol";
+export const TARGET_BACKUP_DEVICE_DIRECTORY="/mdbs_backup1"
+export const TARGET_PG_EXTRA_DEVICE_DIRECTORY="/mdbs_shared"
+export const TARGET_BACKUP_DEVICE_IP="10.207.12.40"
+export const TARGET_PG_EXTRA_DEVICE_IP="10.207.12.40"
+export const USER = "egarciamaya";
+export const TARGET_BACKUP_DEVICE=`${TARGET_BACKUP_DEVICE_IP}:${TARGET_BACKUP_DEVICE_DIRECTORY}`
+export const TARGET_PG_EXTRA_DEVICE=`${TARGET_PG_EXTRA_DEVICE_IP}:${TARGET_PG_EXTRA_DEVICE_DIRECTORY}`
+export const JUMP_HOST = "ssh1-den";
+export const TARGET_HOST = "den-r17-u14";
+export const GITHUB_REPOSITORY = "/home/egarciamaya/pg-scripts";
