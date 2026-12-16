@@ -1,0 +1,495 @@
+
+import {
+    mkdir,
+    readFile,
+    writeFile
+} from "node:fs/promises";
+
+import path from "node:path";
+
+import { loadConfig } from "./lib/config.js";
+
+import {
+    parseDatabaseName
+} from "./lib/migration.js";
+
+import {
+    loadDatabaseManifests,
+    evaluateDatabaseManifests,
+    buildManifestChanges,
+    applyManifestChangesWithYq
+} from "./lib/kubernetes.js";
+
+import { GitRepository } from "./lib/git.js";
+
+import {
+    readLinesFromFile,
+    confirmWithY,
+    redColor,
+    greenColor
+} from "./lib/utils.js";
+
+import {
+    generateNotificationMessages,
+    type DatabaseItem
+} from "./lib/notifications.js";
+
+import type {
+    DatabaseEvaluation
+} from "./lib/types.js";
+
+
+const INPUT_FILE = "inputs/list_of_DBs.txt";
+const OUTPUT_DIR = "outputs";
+const PLAN_FILE = `${OUTPUT_DIR}/migration_plan.json`;
+
+
+interface MigrationPlanEntry {
+
+    database: string;
+    region: string;
+    namespace: string;
+
+    branch: string;
+    baseCommit: string;
+    commit: string;
+    pullRequest: string;
+
+    files: string[];
+
+    volumes: DatabaseEvaluation["volumes"];
+}
+
+
+async function main(): Promise<void> {
+
+    // 1. Load configuration and database list.
+
+    const config = await loadConfig();
+
+    const repository = new GitRepository(
+        config.repository
+    );
+
+    const databases = [...new Set(
+        await readLinesFromFile(INPUT_FILE)
+    )];
+
+    if (databases.length === 0) {
+        throw new Error("Database list is empty");
+    }
+
+    await mkdir(OUTPUT_DIR, { recursive: true });
+
+    // Prevent overwriting a previous migration plan.
+
+    try {
+
+        const previousPlan = JSON.parse(
+            await readFile(PLAN_FILE, "utf8")
+        );
+
+        if (previousPlan.entries?.length > 0) {
+
+            throw new Error(
+                "Existing migration plan found. " +
+                "Archive it before starting another batch."
+            );
+        }
+
+    } catch (error) {
+
+        if (
+            (error as NodeJS.ErrnoException).code
+            !== "ENOENT"
+        ) {
+            throw error;
+        }
+    }
+
+    const plan = {
+        version: 1,
+        environment: config.environment,
+        createdAt: new Date().toISOString(),
+        baseBranch: config.repository.baseBranch,
+        entries: [] as MigrationPlanEntry[]
+    };
+
+    const notifications: DatabaseItem[] = [];
+
+    const missing: string[] = [];
+    const migrated: string[] = [];
+    const blocked: string[] = [];
+    const skipped: string[] = [];
+
+
+    // Save results after processing each database.
+
+    async function saveOutputs(): Promise<void> {
+
+        const files: Record<string, string[]> = {
+
+            "pods_to_be_migrated.txt":
+                plan.entries.map(entry => entry.database),
+
+            "no_files_found.txt": missing,
+
+            "already_migrated.txt": migrated,
+
+            "blocked_databases.txt": blocked,
+
+            "skipped_databases.txt": skipped
+        };
+
+        for (const [file, lines] of Object.entries(files)) {
+
+            await writeFile(
+                `${OUTPUT_DIR}/${file}`,
+                lines.length ? lines.join("\n") + "\n" : "",
+                "utf8"
+            );
+        }
+
+        await writeFile(
+            PLAN_FILE,
+            JSON.stringify(plan, null, 2) + "\n",
+            "utf8"
+        );
+
+        await generateNotificationMessages(
+            notifications,
+            `${OUTPUT_DIR}/messages.txt`
+        );
+    }
+
+
+    await repository.validateBaseBranch();
+
+    await saveOutputs();
+
+
+    // 2. Process each database.
+
+    for (const name of databases) {
+
+        console.log("\n========================================");
+        console.log(`Processing database: ${name}`);
+
+        await repository.validateBaseBranch();
+
+        let database;
+        let manifests;
+        let evaluation;
+
+        try {
+
+            database = parseDatabaseName(name);
+
+            if (!config.regions[database.region]) {
+
+                throw new Error(
+                    `Unknown region: ${database.region}`
+                );
+            }
+
+            manifests = await loadDatabaseManifests(
+                config,
+                database
+            );
+
+            evaluation = evaluateDatabaseManifests(
+                config,
+                manifests
+            );
+
+        } catch (error) {
+
+            if (
+                (error as NodeJS.ErrnoException).code
+                === "ENOENT"
+            ) {
+
+                missing.push(name);
+
+            } else {
+
+                blocked.push(`${name}: ${String(error)}`);
+            }
+
+            console.log(redColor(String(error)));
+
+            await saveOutputs();
+
+            continue;
+        }
+
+
+        // 3. Display current migration status.
+
+        console.log(`Region: ${database.region}`);
+        console.log(`Status: ${evaluation.status}`);
+
+        for (const volume of evaluation.volumes) {
+
+            console.log(
+                `\n${volume.kind}: ${volume.status}`
+            );
+
+            if (volume.current) {
+
+                console.log(
+                    `Current: ${volume.current.server}:` +
+                    volume.current.path
+                );
+            }
+
+            if (volume.target) {
+
+                console.log(
+                    `Target:  ${volume.target.server}:` +
+                    volume.target.path
+                );
+            }
+
+            console.log(`Reason: ${volume.reason}`);
+        }
+
+
+        // 4. Skip migrated or blocked databases.
+
+        if (evaluation.status === "BLOCKED") {
+
+            blocked.push(name);
+
+            await saveOutputs();
+
+            continue;
+        }
+
+        if (!evaluation.requiresMigration) {
+
+            migrated.push(name);
+
+            console.log(
+                greenColor("Already migrated")
+            );
+
+            await saveOutputs();
+
+            continue;
+        }
+
+
+        // 5. Identify expected manifest changes.
+
+        const changes = buildManifestChanges(
+            config,
+            manifests
+        );
+
+        const expectedFiles = changes.map(change =>
+            path.relative(
+                config.repository.localPath,
+                change.filePath
+            )
+        );
+
+        if (expectedFiles.length === 0) {
+
+            throw new Error(
+                `No expected changes for ${name}`
+            );
+        }
+
+        const walDirectory = path.posix.basename(
+            manifests.statefulsetWal.location.path
+        );
+
+        const prefix =
+            `${database.region}-${database.environment}-db-`;
+
+        if (
+            !walDirectory.startsWith(prefix) ||
+            walDirectory === prefix
+        ) {
+
+            blocked.push(
+                `${name}: Invalid WAL directory name`
+            );
+
+            await saveOutputs();
+
+            continue;
+        }
+
+        const shortName = walDirectory
+            .slice(prefix.length)
+            .replace(/_/g, "");
+
+
+        // 6. Create migration branch.
+
+        const baseCommit = await repository.getCommit(
+            "HEAD"
+        );
+
+        const branch =
+            await repository.createMigrationBranch(
+                database
+            );
+
+        if (
+            await repository.getCommit("HEAD")
+            !== baseCommit
+        ) {
+
+            await repository.checkoutBase();
+
+            throw new Error(
+                "Base branch changed. Review and rerun."
+            );
+        }
+
+        console.log(`Migration branch: ${branch}`);
+
+
+        // 7. Execute yq commands.
+
+        await applyManifestChangesWithYq(
+            config,
+            manifests
+        );
+
+        await repository.assertExpectedChanges(
+            expectedFiles
+        );
+
+
+        // 8. Review changes before creating the PR.
+
+        console.log("\nGit diff:\n");
+
+        console.log(await repository.diff());
+
+        const confirmed = await confirmWithY(
+            "Create commit and PR? [y/N]: "
+        );
+
+        if (!confirmed) {
+
+            await repository.discardMigrationChanges(
+                expectedFiles
+            );
+
+            skipped.push(name);
+
+            await saveOutputs();
+
+            continue;
+        }
+
+
+        // 9. Commit, push and create PR.
+
+        const title =
+            `NFS volume migration for database: ${name}`;
+
+        const destinations = evaluation.volumes
+            .filter(volume => volume.status === "PENDING")
+            .map(volume =>
+                `${volume.kind}: ${volume.target?.server}:` +
+                volume.target?.path
+            );
+
+        const body = [
+            `Database: ${name}`,
+            `Region: ${database.region}`,
+            "",
+            "Migration destinations:",
+            ...destinations
+        ].join("\n");
+
+        const commit =
+            await repository.commitMigration(
+                expectedFiles,
+                `feat: ${title}`
+            );
+
+        await repository.pushBranch(branch);
+
+        const pullRequest =
+            await repository.createPullRequest(
+                branch,
+                title,
+                body
+            );
+
+
+        // 10. Save migration information.
+
+        plan.entries.push({
+
+            database: name,
+
+            region: database.region,
+
+            namespace:
+                config.regions[database.region]
+                    .kubernetes.namespace,
+
+            branch,
+            baseCommit,
+            commit,
+            pullRequest,
+
+            files: expectedFiles,
+
+            volumes: evaluation.volumes
+        });
+
+        notifications.push({
+            fullName: name,
+            shortName
+        });
+
+        await saveOutputs();
+
+        await repository.checkoutBase();
+
+        console.log(
+            greenColor(`PR created: ${pullRequest}`)
+        );
+    }
+
+
+    // 11. Final summary.
+
+    console.log("\n========================================");
+    console.log("Migration preparation summary");
+
+    console.log(`PRs created: ${plan.entries.length}`);
+    console.log(`Already migrated: ${migrated.length}`);
+    console.log(`Missing manifests: ${missing.length}`);
+    console.log(`Blocked databases: ${blocked.length}`);
+    console.log(`Skipped databases: ${skipped.length}`);
+
+    console.log(`Migration plan: ${PLAN_FILE}`);
+
+    console.log("\nPreparation completed.");
+}
+
+
+main().catch(error => {
+
+    console.error(
+        redColor("Migration preparation stopped")
+    );
+
+    console.error(error);
+
+    console.error(
+        "Review Git status before running again."
+    );
+
+    process.exitCode = 1;
+});
