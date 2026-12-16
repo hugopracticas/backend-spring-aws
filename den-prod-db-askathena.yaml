@@ -1,0 +1,124 @@
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  labels:
+    app: den-prod-db-askathena
+    application_name: com.medallia.express
+    app.medallia.com/team: mdbs
+    app.kubernetes.io/name: postgres
+    app.medallia.com/environment: production
+    app.kubernetes.io/component: db
+    app.kubernetes.io/instance: askathena
+    express.medallia.com/cluster-name: askathena
+  name: den-prod-db-askathena
+  namespace: athena
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: den-prod-db-askathena
+      application_name: com.medallia.express
+  serviceName: den-prod-db-askathena
+  template:
+    metadata:
+      labels:
+        app: den-prod-db-askathena
+        application_name: com.medallia.express
+        app.medallia.com/team: mdbs
+        app.kubernetes.io/name: postgres
+        app.medallia.com/environment: production
+        app.kubernetes.io/component: db
+        app.kubernetes.io/instance: askathena
+        express.medallia.com/cluster-name: askathena
+      annotations:
+        network.medallia.com/static-ip: "10.196.178.11"
+        logging.medallia.com/appid: "den-prod-db-askathena"
+    spec:
+      terminationGracePeriodSeconds: 3000
+      containers:
+        - command:
+            - /docker-entrypoint.sh
+          image: release-docker.artifactory.eng.medallia.com/mdbs/postgres/pg-run:v4.0.1-pg-13.1
+          imagePullPolicy: IfNotPresent
+          name: pg-run
+          ports:
+            - containerPort: 5432
+              name: pg
+              protocol: TCP
+          volumeMounts:
+            - mountPath: /pg_data
+              name: den-prod-db-askathena
+            - mountPath: /WAL_archive
+              name: den-prod-db-askathena-backup
+            - mountPath: /pg_extra
+              name: den-prod-db-askathena-extra
+            - mountPath: /dev/shm
+              name: dshm
+          resources:
+            requests:
+              cpu: 4
+              memory: 8Gi
+            limits:
+              memory: 8Gi
+          env:
+            - name: AURORA_JOB_NAME
+              value: "den-prod-db-askathena"
+      volumes:
+        - name: den-prod-db-askathena-backup
+          nfs:
+            path: /mdbs_backup1/den-prod-db-askathena
+            server: 10.207.12.40
+        - name: den-prod-db-askathena-extra
+          nfs:
+            path: /mdbs_shared/scripts/database/configuration/postgresql_conf/template/pg_config
+            readOnly: true
+            server: 10.207.12.40
+        - name: den-prod-db-askathena
+          persistentVolumeClaim:
+            claimName: den-prod-db-askathena
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: den-prod-db-askathena
+  namespace: athena
+  labels:
+    app.medallia.com/team: mdbs
+    app.kubernetes.io/name: postgres
+    app.medallia.com/environment: production
+    app.kubernetes.io/component: db
+    app.kubernetes.io/instance: askathena
+    express.medallia.com/cluster-name: askathena
+spec:
+  podSelector:
+    matchLabels:
+      app: den-prod-db-askathena
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 199.102.177.4/32
+        - ipBlock:
+            cidr: 10.207.4.10/32
+        - ipBlock:
+            cidr: 10.196.32.0/24
+        - ipBlock:
+            cidr: 10.196.210.0/23
+        - namespaceSelector:
+            matchLabels:
+              name: athena
+        - namespaceSelector:
+            matchLabels:
+              name: athena-ask-athena-prod
+        - namespaceSelector:
+            matchLabels:
+              name: athena-ask-athena-staging
+```[cite: 1, 2, 3]
+
+**Nota:** En la tercera imagen el archivo llega hasta la línea 122, pero la barra de desplazamiento lateral indica que podría haber un poco más de contenido hacia abajo (como una sección `ports` dentro de `ingress` o algún otro bloque). Si necesitas el resto, pásame la captura de las líneas restantes y lo agrego aquí mismo[cite: 3].

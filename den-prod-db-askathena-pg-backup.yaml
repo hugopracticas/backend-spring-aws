@@ -1,0 +1,69 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  labels:
+    app: den-prod-db-askathena-pg-backup
+    application_name: com.medallia.express
+    app.medallia.com/team: mdbs
+    app.kubernetes.io/name: postgres-backup
+    app.medallia.com/environment: production
+    app.kubernetes.io/component: db
+    app.kubernetes.io/instance: askathena
+    express.medallia.com/cluster-name: askathena
+  name: den-prod-db-askathena-pg-backup
+  namespace: athena
+spec:
+  schedule: '58 * * * *'
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: den-prod-db-askathena-pg-backup
+            application_name: com.medallia.express
+            app.medallia.com/team: mdbs
+            app.kubernetes.io/name: postgres-backup
+            app.medallia.com/environment: production
+            app.kubernetes.io/component: db
+            app.kubernetes.io/instance: askathena
+            express.medallia.com/cluster-name: askathena
+          annotations:
+            logging.medallia.com/appid: "den-prod-db-askathena-pg-backup"
+        spec:
+          containers:
+            - command:
+                - /docker-entrypoint.sh
+              image: release-docker.artifactory.eng.medallia.com/mdbs/postgres/pg-backup:v3.0.0-pg-13.1
+              imagePullPolicy: IfNotPresent
+              name: pg-run
+              ports:
+                - containerPort: 5432
+                  name: pg
+                  protocol: TCP
+              volumeMounts:
+                - mountPath: /backup_root
+                  name: den-prod-db-askathena-pg-backup-backup
+              resources:
+                requests:
+                  cpu: 8
+                  memory: "10Gi"
+                limits:
+                  memory: "10Gi"
+              env:
+                - name: v_backup_target_ip
+                  value: "10.196.178.11"
+                - name: v_dba_host_ip
+                  value: "10.196.32.250"
+                - name: v_ceph_image
+                  value: "den-prod-db-askathena"
+                - name: v_backup_encrypted
+                  value: "NO"
+                - name: AURORA_JOB_NAME
+                  value: "den-prod-db-askathena-pg-backup"
+          restartPolicy: Never
+          volumes:
+            - name: den-prod-db-askathena-pg-backup-backup
+              nfs:
+                path: /mdbs_backup1/den-prod-db-askathena
+                server: 10.207.12.40
