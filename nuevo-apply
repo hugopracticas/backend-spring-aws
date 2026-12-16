@@ -1,0 +1,980 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+
+import { loadConfig, getRegionConfig } from "./lib/config.js";
+import { parseDatabaseName, evaluateDatabase } from "./lib/migration.js";
+import { GitRepository } from "./lib/git.js";
+import { runBashOverDoubleSsh } from "./lib/ssh.js";
+
+import {
+    confirmWithY,
+    assertCommandSuccess,
+    shellQuote,
+    greenColor,
+    redColor,
+    runCommand
+} from "./lib/utils.js";
+
+import type {
+    VolumeEvaluation,
+    NfsLocation,
+    RegionConfig
+} from "./lib/types.js";
+
+const PLAN_FILE = "outputs/migration_plan.json";
+
+interface MigrationPlanEntry {
+    database: string;
+    region: string;
+    namespace: string;
+    branch: string;
+    baseCommit: string;
+    commit: string;
+    pullRequest: string;
+    files: string[];
+    volumes: VolumeEvaluation[];
+}
+
+interface MigrationPlan {
+    version: number;
+    environment: string;
+    createdAt: string;
+    baseBranch: string;
+    entries: MigrationPlanEntry[];
+}
+
+function formatLocation(location: NfsLocation | null): string {
+    return location
+        ? `${location.server}:${location.path}`
+        : "NOT_APPLICABLE";
+}
+
+async function executeRemote(
+    region: RegionConfig,
+    script: string,
+    operation: string
+): Promise<string> {
+
+    console.log(`\n--- ${operation} ---`);
+
+    const result = await runBashOverDoubleSsh(
+        region.ssh,
+        script,
+        { maxAttempts: 1 }
+    );
+
+    if (result.stderr.trim()) {
+        console.error(result.stderr);
+    }
+
+    assertCommandSuccess(result, operation);
+
+    if (result.stdout.trim()) {
+        console.log(result.stdout);
+    }
+
+    return result.stdout.trim();
+}
+
+async function main() {
+
+    const config = await loadConfig();
+
+    const repository = new GitRepository(
+        config.repository
+    );
+
+    const plan: MigrationPlan = JSON.parse(
+        await readFile(PLAN_FILE, "utf8")
+    );
+
+    if (plan.version !== 1) {
+        throw new Error("Unsupported migration plan version");
+    }
+
+    if (plan.environment !== config.environment) {
+        throw new Error("Migration plan environment mismatch");
+    }
+
+    if (plan.baseBranch !== config.repository.baseBranch) {
+        throw new Error("Migration plan base branch mismatch");
+    }
+
+    if (!Array.isArray(plan.entries) || !plan.entries.length) {
+        throw new Error("No pending migrations found");
+    }
+
+    await repository.validateBaseBranch();
+
+    for (const entry of plan.entries) {
+
+        const database = parseDatabaseName(entry.database);
+
+        const region = getRegionConfig(
+            config,
+            database.region
+        );
+
+        if (
+            entry.region !== database.region ||
+            entry.namespace !== region.kubernetes.namespace
+        ) {
+            throw new Error(
+                `Region or namespace mismatch: ${entry.database}`
+            );
+        }
+
+        const cronjob = entry.volumes.find(
+            v => v.kind === "CRONJOB_BACKUP"
+        );
+
+        const wal = entry.volumes.find(
+            v => v.kind === "STATEFULSET_WAL"
+        );
+
+        const extra = entry.volumes.find(
+            v => v.kind === "STATEFULSET_EXTRA"
+        );
+
+        if (
+            !cronjob || !wal || !extra ||
+            entry.volumes.length !== 3
+        ) {
+            throw new Error("Incomplete migration plan");
+        }
+
+        const evaluation = evaluateDatabase(
+            database,
+            region,
+            cronjob.current,
+            wal.current,
+            extra.current
+        );
+
+        for (const volume of evaluation.volumes) {
+
+            const planned = entry.volumes.find(
+                v => v.kind === volume.kind
+            );
+
+            if (
+                !planned ||
+                planned.status !== volume.status ||
+                formatLocation(planned.target) !==
+                formatLocation(volume.target)
+            ) {
+                throw new Error(
+                    `Migration rules mismatch: ${volume.kind}`
+                );
+            }
+        }
+
+        if (!evaluation.requiresMigration) {
+            throw new Error("Invalid or empty migration");
+        }
+
+        const migrateCronJob = cronjob.status === "PENDING";
+        const migrateWal = wal.status === "PENDING";
+        const migrateExtra = extra.status === "PENDING";
+
+        const migrateStatefulSet = migrateWal || migrateExtra;
+        const migrateBackup = migrateCronJob || migrateWal;
+
+        const namespace = entry.namespace;
+        const realPodName = `${entry.database}-0`;
+        const cronjobName = `${entry.database}-pg-backup`;
+
+        const remoteRepo = config.repository.remotePath;
+        const baseBranch = config.repository.baseBranch;
+
+        const manifestsDirectory = path.posix.join(
+            config.repository.manifestsPath,
+            entry.region
+        );
+
+        const statefulsetFile = path.posix.join(
+            manifestsDirectory,
+            `${entry.database}.yaml`
+        );
+
+        const cronjobFile = path.posix.join(
+            manifestsDirectory,
+            `${cronjobName}.yaml`
+        );
+
+        const kubectl =
+            `kubectl --kubeconfig ` +
+            `${shellQuote(region.kubernetes.kubeconfig)} ` +
+            `-n ${shellQuote(namespace)}`;
+
+        const podExec =
+            `${kubectl} exec ${shellQuote(realPodName)} --`;
+
+        console.log("\n========================================");
+        console.log(greenColor(entry.database));
+        console.log(`Region: ${entry.region}`);
+        console.log(`Namespace: ${namespace}`);
+        console.log(`Branch: ${entry.branch}`);
+        console.log(`PR: ${entry.pullRequest}`);
+        console.log("========================================");
+
+        for (const volume of entry.volumes) {
+
+            console.log(`\n${volume.kind}: ${volume.status}`);
+            console.log(`Current: ${formatLocation(volume.current)}`);
+            console.log(`Target: ${formatLocation(volume.target)}`);
+        }
+
+        /*
+         * 1. Validate pull request.
+         */
+
+        const prResult = await runCommand(
+            "gh",
+            [
+                "pr", "view", entry.pullRequest,
+                "--json",
+                "state,headRefName,headRefOid,baseRefName,reviewDecision"
+            ],
+            { cwd: config.repository.localPath }
+        );
+
+        assertCommandSuccess(
+            prResult,
+            "Pull request validation"
+        );
+
+        const pr = JSON.parse(prResult.stdout);
+
+        if (
+            pr.state !== "OPEN" ||
+            pr.headRefName !== entry.branch ||
+            pr.headRefOid !== entry.commit ||
+            pr.baseRefName !== baseBranch
+        ) {
+            throw new Error("Pull request does not match migration plan");
+        }
+
+        if (
+            config.environment !== "lab" &&
+            pr.reviewDecision !== "APPROVED"
+        ) {
+            throw new Error("Pull request has not been approved");
+        }
+
+        /*
+         * 2. Validate pod status.
+         */
+
+        const findPodScript = `
+set -euo pipefail
+
+${kubectl} get pod ${shellQuote(realPodName)}
+
+${kubectl} wait \
+  --for=condition=Ready \
+  pod/${realPodName} \
+  --timeout=30s
+
+test "$(${kubectl} get pod ${realPodName} \
+  -o jsonpath='{.status.phase}')" = "Running"
+`;
+
+        await executeRemote(
+            region,
+            findPodScript,
+            "Validate pod status"
+        );
+
+        /*
+         * 3. Validate live NFS mounts.
+         */
+
+        const getVolumesScript = `
+set -euo pipefail
+
+${podExec} df -h
+`;
+
+        const volumesOutput = await executeRemote(
+            region,
+            getVolumesScript,
+            "Get current NFS mounts"
+        );
+
+        function validateMount(
+            output: string,
+            mountPath: string,
+            expected: NfsLocation | null
+        ) {
+
+            const matches = output
+                .split("\\n")
+                .flatMap(line => line.split("\n"))
+                .map(line => line.trim().split(/\s+/))
+                .filter(columns =>
+                    columns[columns.length - 1] === mountPath
+                );
+
+            if (!expected) {
+
+                if (matches.length !== 0) {
+                    throw new Error(
+                        `Unexpected mount: ${mountPath}`
+                    );
+                }
+
+                return;
+            }
+
+            if (
+                matches.length !== 1 ||
+                matches[0][0] !== formatLocation(expected)
+            ) {
+                throw new Error(
+                    `Unexpected NFS source for ${mountPath}`
+                );
+            }
+        }
+
+        validateMount(
+            volumesOutput,
+            "/WAL_archive",
+            wal.current
+        );
+
+        validateMount(
+            volumesOutput,
+            "/pg_extra",
+            extra.current
+        );
+
+        /*
+ * Validate current CronJob NFS.
+ */
+
+        const currentCronjobScript = `
+set -euo pipefail
+
+${kubectl} get cronjob ${cronjobName} -o json |
+jq -er --arg NAME "${cronjobName}-backup" '
+.spec.jobTemplate.spec.template.spec.volumes[]
+| select(.name == $NAME)
+| .nfs
+| .server + ":" + .path
+'
+`;
+
+        const currentCronjob = await executeRemote(
+            region,
+            currentCronjobScript,
+            "Validate current CronJob NFS"
+        );
+
+        if (currentCronjob !== formatLocation(cronjob.current)) {
+            throw new Error(
+                "Current CronJob NFS does not match migration plan"
+            );
+        }
+
+        /*
+         * 4. Synchronize remote repository.
+         */
+
+        const syncMasterScript = `
+set -euo pipefail
+
+cd ${shellQuote(remoteRepo)}
+
+test -z "$(git status --porcelain)"
+
+git checkout ${shellQuote(baseBranch)}
+
+git fetch origin
+
+git merge --ff-only \
+  ${shellQuote(`origin/${baseBranch}`)}
+
+git merge-base --is-ancestor \
+  ${shellQuote(entry.baseCommit)} HEAD
+
+test "$(git rev-parse \
+  ${shellQuote(`origin/${entry.branch}`)})" \
+  = ${shellQuote(entry.commit)}
+
+git checkout --detach ${shellQuote(entry.commit)}
+
+test "$(git rev-parse HEAD)" \
+  = ${shellQuote(entry.commit)}
+`;
+
+        await executeRemote(
+            region,
+            syncMasterScript,
+            "Synchronize remote repository"
+        );
+
+        /*
+         * 5. Show Kubernetes diff.
+         */
+
+        const filesToApply: string[] = [];
+
+        if (migrateStatefulSet) {
+            filesToApply.push(statefulsetFile);
+        }
+
+        if (migrateCronJob) {
+            filesToApply.push(cronjobFile);
+        }
+
+        const expectedFiles = [...filesToApply].sort();
+        const plannedFiles = [...entry.files].sort();
+
+        if (
+            JSON.stringify(expectedFiles) !==
+            JSON.stringify(plannedFiles)
+        ) {
+            throw new Error("Unexpected files in migration plan");
+        }
+
+        const kubectlDiffScript = `
+set -euo pipefail
+
+cd ${shellQuote(remoteRepo)}
+
+for FILE in ${filesToApply.map(shellQuote).join(" ")}; do
+
+    RESULT=0
+
+    ${kubectl} diff -f "$FILE" || RESULT=$?
+
+    if [ "$RESULT" -gt 1 ]; then
+        exit "$RESULT"
+    fi
+
+done
+`;
+
+        await executeRemote(
+            region,
+            kubectlDiffScript,
+            "Kubernetes diff"
+        );
+
+        /*
+         * 6. Obtain real PostgreSQL database name.
+         */
+
+        const getRealDBNameScript = `
+set -euo pipefail
+
+${kubectl} exec -i ${realPodName} -- bash <<'POD_SCRIPT'
+
+set -euo pipefail
+
+su - postgres -c "psql -d postgres -v ON_ERROR_STOP=1 -t -A" <<'SQL'
+
+select datname
+from pg_database
+where datistemplate = false
+  and datname not in ('postgres', 'template0', 'template1')
+order by datname;
+
+SQL
+
+POD_SCRIPT
+`;
+
+        const databaseOutput = await executeRemote(
+            region,
+            getRealDBNameScript,
+            "Get PostgreSQL database name"
+        );
+
+        const databaseNames = databaseOutput
+            .split("\n")
+            .map(line => line.trim())
+            .filter(Boolean);
+
+        let realDataBaseName: string;
+
+if (databaseNames.length === 1) {
+
+    realDataBaseName = databaseNames[0];
+
+} else if (databaseNames.length > 1) {
+
+    let expectedDatabaseName = database.podName;
+
+    if (config.environment === "lab") {
+
+        const getExpectedDBNameScript = `
+set -euo pipefail
+
+${podExec} printenv POSTGRES_DB
+`;
+
+        expectedDatabaseName = await executeRemote(
+            region,
+            getExpectedDBNameScript,
+            "Get expected PostgreSQL database name"
+        );
+    }
+
+    console.log("Several coincidences...");
+    console.log("Logs DBs:", databaseNames);
+    console.log(`continuing with: ${expectedDatabaseName}`);
+
+    if (!databaseNames.includes(expectedDatabaseName)) {
+        throw new Error(
+            `Expected database ${expectedDatabaseName} was not found`
+        );
+    }
+
+    const RshouldItContinue = await confirmWithY(
+        `Continue with ${expectedDatabaseName}? [y/N]: `
+    );
+
+    if (!RshouldItContinue) {
+
+        await executeRemote(
+            region,
+            `
+set -euo pipefail
+cd ${shellQuote(config.repository.remotePath)}
+git checkout ${shellQuote(config.repository.baseBranch)}
+`,
+            "Return to base branch"
+        );
+
+        continue;
+    }
+
+    realDataBaseName = expectedDatabaseName;
+
+} else {
+
+    throw new Error(
+        "Unable to determine PostgreSQL database name safely"
+    );
+}
+
+        if (!/^[a-zA-Z0-9_-]+$/.test(realDataBaseName)) {
+            throw new Error("Unsupported PostgreSQL database name");
+        }
+
+        console.log(
+            `PostgreSQL database: ${greenColor(realDataBaseName)}`
+        );
+
+        /*
+         * 7. Check PostgreSQL activity.
+         */
+
+        const isDBInUseScript = `
+set -euo pipefail
+
+${kubectl} exec -i ${realPodName} -- bash <<'POD_SCRIPT'
+
+set -euo pipefail
+
+su - postgres -c "psql -d ${realDataBaseName} -v ON_ERROR_STOP=1 -t -A" <<'SQL'
+
+select coalesce(json_agg(row_to_json(t)), '[]'::json)
+from (
+    select
+        pid,
+        usename,
+        datname,
+        client_addr,
+        application_name,
+        state,
+        wait_event_type,
+        wait_event,
+        backend_start,
+        xact_start,
+        query_start,
+        state_change,
+        now() - xact_start as transaction_duration,
+        now() - query_start as query_duration,
+        now() - state_change as state_duration,
+        query
+    from pg_stat_activity
+    where pid <> pg_backend_pid()
+      and datname is not null
+      and (
+          state = 'active'
+          or state like 'idle in transaction%'
+          or xact_start is not null
+      )
+    order by
+        datname,
+        xact_start nulls last,
+        query_start nulls last
+) t;
+
+SQL
+
+POD_SCRIPT
+`;
+
+        const activityOutput = await executeRemote(
+            region,
+            isDBInUseScript,
+            "Check PostgreSQL activity"
+        );
+
+        const activity = JSON.parse(activityOutput);
+
+        if (!Array.isArray(activity)) {
+            throw new Error("Invalid PostgreSQL activity response");
+        }
+
+        if (activity.length > 0) {
+
+            console.log(redColor("DATABASE IN USE"));
+
+            if (!await confirmWithY(
+                "Active transactions detected. Continue anyway? [y/N]: "
+            )) {
+                throw new Error("Migration cancelled");
+            }
+
+        } else {
+
+            console.log(greenColor("No active transactions detected"));
+        }
+
+        /*
+         * 8. Manual confirmation.
+         */
+
+        if (!await confirmWithY(
+            `Apply migration for ${entry.database}? [y/N]: `
+        )) {
+
+            await executeRemote(
+                region,
+                `
+set -euo pipefail
+cd ${shellQuote(remoteRepo)}
+git checkout ${shellQuote(baseBranch)}
+`,
+                "Return to base branch"
+            );
+
+            continue;
+        }
+
+        /*
+         * 9. Prepare backup NFS directory.
+         */
+
+        if (migrateBackup) {
+
+            const target = wal.target;
+
+            if (!target) {
+                throw new Error("Backup target not found");
+            }
+
+            const matchingRules = region.migration.backup.rules
+                .filter(rule =>
+                    rule.target.server === target.server &&
+                    target.path.startsWith(
+                        `${rule.target.path}/`
+                    )
+                );
+
+            if (matchingRules.length !== 1) {
+                throw new Error("Backup export could not be determined");
+            }
+
+            const targetRoot = matchingRules[0].target.path;
+
+            const newDirectoryName = target.path.slice(
+                targetRoot.length + 1
+            );
+
+            if (
+                newDirectoryName !== entry.database
+            ) {
+                throw new Error("Unexpected backup directory name");
+            }
+
+            const targetBackupDirectory =
+                config.environment === "lab"
+                    ? `/mnt/migration-lab/${path.posix.basename(
+                        targetRoot
+                    ).replace(/^mdbs_/, "")}`
+                    : `/mnt/mdbs_backups/backup_${entry.region}_tmp1`;
+
+            const targetDirectory = path.posix.join(
+                targetBackupDirectory,
+                newDirectoryName
+            );
+
+            const prepareDirectoryCommand =
+                config.environment === "lab"
+                    ? `sudo -n /usr/bin/setpriv \
+--reuid=999 --regid=999 --clear-groups \
+/usr/bin/mkdir -p ${shellQuote(`${targetDirectory}/5432`)}`
+                    : `sudo -n mkdir -p ${shellQuote(
+                        `${targetDirectory}/5432`
+                    )}
+sudo -n chown --recursive postgres:postgres \
+${shellQuote(targetDirectory)}`;
+
+            const prepareMountPoint =
+                config.environment === "lab"
+                    ? `test -d ${shellQuote(targetBackupDirectory)}`
+                    : `sudo -n mkdir -p ${shellQuote(targetBackupDirectory)}`;
+
+            const mountVolumesScript = `
+set -euo pipefail
+
+${prepareMountPoint}
+
+if mountpoint -q ${shellQuote(targetBackupDirectory)}; then
+    echo "Mount point already in use"
+    exit 1
+fi
+
+sudo -n mount \
+  ${shellQuote(`${target.server}:${targetRoot}`)} \
+  ${shellQuote(targetBackupDirectory)}
+
+trap 'sudo -n umount ${targetBackupDirectory}' EXIT
+
+TARGET_DIR=${shellQuote(targetDirectory)}
+
+if [ -d "$TARGET_DIR" ]; then
+
+    echo "Directory already exists: $TARGET_DIR"
+
+else
+
+    echo "Creating directory: $TARGET_DIR"
+
+    ${prepareDirectoryCommand}
+
+fi
+
+stat -c 'Path: %n | Owner: %U | Group: %G | Permissions: %A' \
+  "$TARGET_DIR"
+
+ls -la "$TARGET_DIR"
+
+test -d "$TARGET_DIR/5432"
+
+sudo -n umount ${shellQuote(targetBackupDirectory)}
+
+trap - EXIT
+`;
+
+            await executeRemote(
+                region,
+                mountVolumesScript,
+                "Prepare backup NFS directory"
+            );
+        }
+
+        /*
+         * 10. Apply StatefulSet.
+         */
+
+        if (migrateStatefulSet) {
+            console.log();
+            console.log("Monitor pod status from compute node:");
+            console.log(`${kubectl} get po ${shellQuote(`${entry.database}-0`)} -w`);
+            console.log();
+
+            const applyScript = `
+set -euo pipefail
+
+cd ${shellQuote(remoteRepo)}
+
+test "$(git rev-parse HEAD)" \
+  = ${shellQuote(entry.commit)}
+
+${kubectl} apply -f ${shellQuote(statefulsetFile)}
+
+sleep 70
+
+${kubectl} rollout status \
+  statefulset/${entry.database} \
+  --timeout=600s
+
+${kubectl} wait \
+  --for=condition=Ready \
+  pod/${realPodName} \
+  --timeout=300s
+`;
+
+            await executeRemote(
+                region,
+                applyScript,
+                "Apply StatefulSet and wait for rollout"
+            );
+        }
+
+        /*
+         * 11. Recreate CronJob.
+         */
+
+        if (migrateCronJob) {
+
+            const recreatePodAndJobScript = `
+set -euo pipefail
+
+cd ${shellQuote(remoteRepo)}
+
+test "$(git rev-parse HEAD)" \
+  = ${shellQuote(entry.commit)}
+
+${kubectl} delete cronjob ${cronjobName}
+
+sleep 5
+
+${kubectl} apply -f ${shellQuote(cronjobFile)}
+`;
+
+            await executeRemote(
+                region,
+                recreatePodAndJobScript,
+                "Recreate CronJob"
+            );
+        }
+
+        /*
+         * 12. Switch PostgreSQL WAL.
+         */
+
+        if (migrateBackup) {
+
+            const pgSwitchScript = `
+set -euo pipefail
+
+${kubectl} exec -i ${realPodName} -- bash <<'POD_SCRIPT'
+
+set -euo pipefail
+
+DB_NAME="${realDataBaseName}"
+
+VERSION_NUM=$(su - postgres -c \
+"psql -d \\"$DB_NAME\\" -v ON_ERROR_STOP=1 -t -A \
+-c 'show server_version_num;'")
+
+VERSION_NUM=$(echo "$VERSION_NUM" | tr -d '[:space:]')
+
+echo "Detected PostgreSQL server_version_num: $VERSION_NUM"
+
+if [ "$VERSION_NUM" -ge 100000 ]; then
+
+    echo "Executing pg_switch_wal()..."
+
+    su - postgres -c \
+    "psql -d \\"$DB_NAME\\" -v ON_ERROR_STOP=1 \
+    -c 'select pg_switch_wal();'"
+
+else
+
+    echo "Executing pg_switch_xlog()..."
+
+    su - postgres -c \
+    "psql -d \\"$DB_NAME\\" -v ON_ERROR_STOP=1 \
+    -c 'select pg_switch_xlog();'"
+
+fi
+
+POD_SCRIPT
+`;
+
+            await executeRemote(
+                region,
+                pgSwitchScript,
+                "Switch PostgreSQL WAL"
+            );
+        }
+
+        /*
+         * 13. Final NFS validation.
+         */
+
+        const finalVolumesOutput = await executeRemote(
+            region,
+            getVolumesScript,
+            "Validate final NFS mounts"
+        );
+
+        validateMount(
+            finalVolumesOutput,
+            "/WAL_archive",
+            wal.target
+        );
+
+        validateMount(
+            finalVolumesOutput,
+            "/pg_extra",
+            extra.target
+        );
+
+        const cronjobValidationScript = `
+set -euo pipefail
+
+${kubectl} get cronjob ${cronjobName} -o json |
+jq -er --arg NAME "${cronjobName}-backup" '
+.spec.jobTemplate.spec.template.spec.volumes[]
+| select(.name == $NAME)
+| .nfs
+| .server + ":" + .path
+'
+`;
+
+        const finalCronjob = await executeRemote(
+            region,
+            cronjobValidationScript,
+            "Validate final CronJob NFS"
+        );
+
+        if (finalCronjob !== formatLocation(cronjob.target)) {
+            throw new Error("CronJob NFS validation failed");
+        }
+
+        /*
+         * 14. Return repository to base branch.
+         */
+
+        await executeRemote(
+            region,
+            `
+set -euo pipefail
+
+cd ${shellQuote(remoteRepo)}
+
+test -z "$(git status --porcelain)"
+
+git checkout ${shellQuote(baseBranch)}
+`,
+            "Return repository to base branch"
+        );
+
+        console.log(
+            greenColor(
+                `DATABASE FULLY MIGRATED: ${entry.database}`
+            )
+        );
+    }
+}
+
+main().catch(error => {
+
+    console.error(
+        redColor("MIGRATION ABORTED")
+    );
+
+    console.error(error);
+
+    process.exitCode = 1;
+});
